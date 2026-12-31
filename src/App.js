@@ -909,8 +909,8 @@ const ForgotPasswordModal = ({ onClose, role = "member" }) => {
   const handleSend = async () => {
     setFpState("sending");
     try {
-      const { data } = await supabase.from("users").select("id").eq("email_id", fpEmail.trim().toLowerCase());
-      setFpState(data?.length > 0 ? "sent" : "notfound");
+      const { data: exists } = await supabase.rpc("staff_email_exists", { p_email: fpEmail.trim().toLowerCase() });
+      setFpState(exists ? "sent" : "notfound");
     } catch {
       setFpState("notfound");
     }
@@ -1020,27 +1020,30 @@ const LoginPage = ({ onLogin, onRegister, initialTab = "member" }) => {
     try {
       const role = tab === "librarian" ? "librarian" : tab === "admin" ? "admin" : "member";
       const isMember = role === "member";
-      const queryField = isMember ? "membership_id" : "email_id";
       const queryValue = isMember ? identifier.trim().toUpperCase() : identifier.trim().toLowerCase();
-      const { data: users, error: dbErr } = await supabase.from("users").select("*").eq(queryField, queryValue).eq("role", role);
-      if (dbErr) throw dbErr;
-      const found = users?.[0];
-      if (!found) { setError(isMember ? "No account found with this Membership ID." : "No account found with this email address."); return; }
-      if (!found.password) {
-        if (!isMember || password !== DEFAULT_MEMBER_PASSWORD) {
-          setError(isMember ? `Incorrect password. New members can sign in with the default password "${DEFAULT_MEMBER_PASSWORD}".` : "No password set. Contact the librarian.");
+      // Look up the sign-in address for this Membership ID / email, then let Supabase Auth
+      // check the password. The browser never sees anyone's password or other members' data.
+      const { data: loginEmail, error: lookupErr } = await supabase.rpc("login_email", { p_role: role, p_identifier: queryValue });
+      if (lookupErr) throw lookupErr;
+      if (!loginEmail) { setError(isMember ? "No account found with this Membership ID." : "No account found with this email address."); return; }
+      const { data: authData, error: authErr } = await supabase.auth.signInWithPassword({ email: loginEmail, password });
+      if (authErr) {
+        if (authErr.status === 400 || /invalid/i.test(authErr.message || "")) {
+          setError("Incorrect password.");
           return;
         }
-      } else if (found.password !== password) {
-        setError("Incorrect password.");
-        return;
+        throw authErr;
       }
+      const { data: found, error: dbErr } = await supabase.from("users").select("*").eq("id", authData.user.id).maybeSingle();
+      if (dbErr) throw dbErr;
+      if (!found) { await supabase.auth.signOut(); setError("No account found."); return; }
       // users.status is unreliable/blank for many existing accounts (across all roles) — approval_status
       // is the authoritative field. Librarian/admin accounts use "active"/"inactive"; members use
       // "pending"/"approved"/"cancelled". Treat both being blank as active/approved rather than
       // locking out accounts that were never stamped.
       const accountApproval = (found.approval_status || found.status || "").trim().toLowerCase();
       if (accountApproval && accountApproval !== "active" && accountApproval !== "approved") {
+        await supabase.auth.signOut();
         setError(accountApproval === "pending" ? "Your membership is awaiting librarian approval." : "Your account is inactive. Contact admin.");
         return;
       }
@@ -1179,15 +1182,23 @@ const RegisterPage = ({ onRegisterSuccess, onBack, settings, members, branches }
   };
 
   // Member IDs are assigned once, at registration, and are never reissued — mirrors
-  // computeNextMembershipId in the Librarian Add Member form.
-  const computeNextMembershipId = () => {
-    const joinDate = today();
-    const sameMonthCount = (members || []).filter(m => m.joined &&
-      new Date(m.joined).getFullYear() === new Date(joinDate).getFullYear() &&
-      new Date(m.joined).getMonth() === new Date(joinDate).getMonth()
-    ).length;
-    return genMembershipId(joinDate, sameMonthCount);
+  // computeNextMembershipId in the Librarian Add Member form. Visitors can't read the members
+  // list any more, so the same-month count comes from the database.
+  const [sameMonthCount, setSameMonthCount] = useState(0);
+  const fetchSameMonthCount = async () => {
+    try {
+      const { data, error } = await supabase.rpc("members_joined_in_month", { p_date: today() });
+      if (error) throw error;
+      const n = Number(data) || 0;
+      setSameMonthCount(n);
+      return n;
+    } catch (err) {
+      console.error("RegisterPage: members_joined_in_month failed —", err?.message || err);
+      return sameMonthCount;
+    }
   };
+  useEffect(() => { fetchSameMonthCount(); }, []); // eslint-disable-line
+  const computeNextMembershipId = (count = sameMonthCount) => genMembershipId(today(), count);
 
   // Step 1 only validates and moves to Payment — nothing is written to the users table
   // yet, so a visitor who fills the form but abandons before paying leaves no member
@@ -1211,7 +1222,7 @@ const RegisterPage = ({ onRegisterSuccess, onBack, settings, members, branches }
     if (!paymentTxnId.trim()) { setPaymentTxnError("Enter the transaction / reference number."); return; }
     setPaymentTxnError("");
     setPaymentSubmitting(true);
-    const newMembershipId = computeNextMembershipId();
+    const newMembershipId = computeNextMembershipId(await fetchSameMonthCount());
     const finalPassword = form.password.trim() || deriveDefaultPassword(form.name, form.childMemberDOB) || DEFAULT_MEMBER_PASSWORD;
     const insertData = {
       child_member_name: form.name.trim(),
@@ -1238,14 +1249,32 @@ const RegisterPage = ({ onRegisterSuccess, onBack, settings, members, branches }
       membership_plan_description: form.planDescription || null,
       comments: form.comments || null,
       membership_plan: selectedPlan?.name || null,
+      payment_reference_no: paymentTxnId.trim(),
     };
+    const dateStr = today();
+    // Enrollment always happens "now" for self-registration, so re-derive the first-month
+    // proration from today's date rather than trusting the subscriptionFee param — keeps the
+    // payment rows correct even if payment is submitted a moment after the UI computed it.
+    const firstMonth = firstMonthSubscriptionPlan(dateStr, plan?.cost || 0);
+    const paymentRows = [
+      { date: dateStr, member_id: newMembershipId, child_member_name: insertData.child_member_name, book_plan: plan?.name || null, amount_paid: registrationFee, payment_method: paymentChoice, fee_paid_month: null, payment_type: "Registration" },
+      { date: dateStr, member_id: newMembershipId, child_member_name: insertData.child_member_name, book_plan: plan?.name || null, amount_paid: depositFee, payment_method: paymentChoice, fee_paid_month: null, payment_type: "Deposit" },
+      ...(firstMonth.complementaryMonthLabel ? [{ date: dateStr, member_id: newMembershipId, child_member_name: insertData.child_member_name, book_plan: plan?.name || null, amount_paid: 0, payment_method: "Complementary", fee_paid_month: firstMonth.complementaryMonthLabel, payment_type: "Subscription" }] : []),
+      { date: dateStr, member_id: newMembershipId, child_member_name: insertData.child_member_name, book_plan: plan?.name || null, amount_paid: firstMonth.chargeNowAmount, payment_method: paymentChoice, fee_paid_month: firstMonth.chargeNowMonthLabel, payment_type: "Subscription" },
+    ];
+    // One call creates the pending member with their payment and status rows. The database
+    // fixes role, approval and fees, so a visitor can't make themselves staff.
     let member;
     try {
-      const { data, error } = await supabase.from("users").insert(insertData).select().single();
+      const { data, error } = await supabase.rpc("register_member", {
+        p_member: { ...insertData, payment_method: paymentChoice },
+        p_payments: paymentRows,
+        p_status: { membership_plan: plan?.name || null, last_paid_month: firstMonth.lastPaidMonth },
+      });
       if (error) throw error;
-      member = dbToUser(data);
+      member = { ...dbToUser(data), password: finalPassword };
     } catch (err) {
-      console.error("RegisterPage: users.insert failed —", err?.message || err);
+      console.error("RegisterPage: register_member failed —", err?.message || err);
       member = {
         id: "PENDING_" + Date.now(), membershipId: newMembershipId,
         name: form.name.trim(), email: form.email.trim().toLowerCase(),
@@ -1256,30 +1285,6 @@ const RegisterPage = ({ onRegisterSuccess, onBack, settings, members, branches }
       };
     }
     setCreatedMember(member);
-    const dateStr = today();
-    // Enrollment always happens "now" for self-registration, so re-derive the first-month
-    // proration from today's date rather than trusting the subscriptionFee param — keeps the
-    // payment rows correct even if payment is submitted a moment after the UI computed it.
-    const firstMonth = firstMonthSubscriptionPlan(dateStr, plan?.cost || 0);
-    const paymentRows = [
-      { date: dateStr, member_id: member.membershipId, child_member_name: member.name, book_plan: plan?.name || null, amount_paid: registrationFee, payment_method: paymentChoice, fee_paid_month: null, payment_type: "Registration" },
-      { date: dateStr, member_id: member.membershipId, child_member_name: member.name, book_plan: plan?.name || null, amount_paid: depositFee, payment_method: paymentChoice, fee_paid_month: null, payment_type: "Deposit" },
-      ...(firstMonth.complementaryMonthLabel ? [{ date: dateStr, member_id: member.membershipId, child_member_name: member.name, book_plan: plan?.name || null, amount_paid: 0, payment_method: "Complementary", fee_paid_month: firstMonth.complementaryMonthLabel, payment_type: "Subscription" }] : []),
-      { date: dateStr, member_id: member.membershipId, child_member_name: member.name, book_plan: plan?.name || null, amount_paid: firstMonth.chargeNowAmount, payment_method: paymentChoice, fee_paid_month: firstMonth.chargeNowMonthLabel, payment_type: "Subscription" },
-    ];
-    try {
-      await supabase.from("payments").insert(paymentRows);
-    } catch (err) { console.error("RegisterPage: payments.insert failed —", err?.message || err); }
-    try {
-      await supabase.from("status").insert({
-        member_id: member.membershipId, member_name: member.name,
-        status: "Pending", membership_plan: plan?.name || null,
-        last_paid_month: firstMonth.lastPaidMonth, number_of_books_with_member: 0,
-      });
-    } catch (err) { console.error("RegisterPage: status.insert failed —", err?.message || err); }
-    try {
-      await supabase.from("users").update({ payment_reference_no: paymentTxnId.trim(), payment_method: paymentChoice }).eq("id", member.id);
-    } catch (err) { console.error("RegisterPage: users.update (payment_reference_no) failed —", err?.message || err); }
     onRegisterSuccess(member);
     setPaymentSubmitting(false);
     setStep("success");
@@ -6158,6 +6163,13 @@ export default function App() {
     } catch { return DEFAULT_SETTINGS; }
   });
 
+  const [user,         setUser]         = useState(() => {
+    try { const s = localStorage.getItem("arivagam_user"); return s ? JSON.parse(s) : null; } catch { return null; }
+  });
+  const [page,         setPage]         = useState(() => {
+    try { const s = localStorage.getItem("arivagam_user"); if (!s) return "home"; const u = JSON.parse(s); return u.role === "admin" ? "admin" : u.role === "librarian" ? "librarian" : "member"; } catch { return "home"; }
+  });
+
   // Load live data from Supabase on mount
   useEffect(() => {
     // Supabase/PostgREST caps each response at 1000 rows by default — page through
@@ -6203,17 +6215,18 @@ export default function App() {
             console.warn("branches seed failed:", err.message);
           }
         }
+        // Access rules decide what comes back: visitors get the catalogue only, a member gets
+        // their own rows, staff get everything. Always replace what was loaded before, so
+        // nothing from an earlier sign-in stays in memory after signing out.
         if (booksData.length)       setBooks(booksData.map(dbToBook));
-        if (usersRes.data?.length) {
-          setMembers(usersRes.data.filter(u => u.role === "member").map(dbToUser));
-          setLibrarians(usersRes.data.filter(u => u.role === "librarian").map(dbToUser));
-        }
-        if (txnsRes.data?.length)   setTransactions(txnsRes.data.map(dbToTxn));
-        if (reqsRes.data)           setRequests(reqsRes.data.map(dbToRequest));
+        setMembers((usersRes.data || []).filter(u => u.role === "member").map(dbToUser));
+        setLibrarians((usersRes.data || []).filter(u => u.role === "librarian").map(dbToUser));
+        setTransactions((txnsRes.data || []).map(dbToTxn));
+        setRequests((reqsRes.data || []).map(dbToRequest));
         if (copiesData.length)      setBookCopies(copiesData.map(dbToCopy));
-        if (waitRes.data?.length)   setWaitlist(waitRes.data.map(dbToWaitlist));
-        if (paymentsData.length)    setPayments(paymentsData.map(dbToPayment));
-        if (statusRes.data)         setMemberStatuses(statusRes.data.map(dbToMemberStatus));
+        setWaitlist((waitRes.data || []).map(dbToWaitlist));
+        setPayments(paymentsData.map(dbToPayment));
+        setMemberStatuses((statusRes.data || []).map(dbToMemberStatus));
         if (feeRes.data) {
           // Load full settings from DB if available (saved via saveSettings)
           if (feeRes.data.settings_json) {
@@ -6247,7 +6260,19 @@ export default function App() {
         console.warn("Supabase load failed:", err.message);
       }
     };
-    load();
+    // Load once the saved sign-in (if any) is known, and again whenever someone signs in or out.
+    // supabase calls are deferred out of the auth callback, as the Supabase docs advise.
+    const { data: authSub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "INITIAL_SESSION" || event === "SIGNED_IN" || event === "SIGNED_OUT") {
+        if (!session) {
+          // Signed out (or an old login saved before Supabase Auth) — drop the stored user.
+          try { localStorage.removeItem("arivagam_user"); } catch {}
+          setUser(null);
+          setPage(prev => (prev === "admin" || prev === "librarian" || prev === "member") ? "home" : prev);
+        }
+        setTimeout(() => { load(); }, 0);
+      }
+    });
 
     // Realtime: pick up borrow requests and book availability changes from other sessions
     const channel = supabase.channel("live_updates")
@@ -6266,15 +6291,9 @@ export default function App() {
       })
       .subscribe();
 
-    return () => { supabase.removeChannel(channel); };
+    return () => { supabase.removeChannel(channel); authSub?.subscription?.unsubscribe(); };
   }, []);
 
-  const [user,         setUser]         = useState(() => {
-    try { const s = localStorage.getItem("arivagam_user"); return s ? JSON.parse(s) : null; } catch { return null; }
-  });
-  const [page,         setPage]         = useState(() => {
-    try { const s = localStorage.getItem("arivagam_user"); if (!s) return "home"; const u = JSON.parse(s); return u.role === "admin" ? "admin" : u.role === "librarian" ? "librarian" : "member"; } catch { return "home"; }
-  });
   const [pageParams,   setPageParams]   = useState({});
   const [selectedBook, setSelectedBook] = useState(null);
   const [toast,        setToast]        = useState(null);
@@ -6295,12 +6314,14 @@ export default function App() {
   }, []);
 
   const login = useCallback((u) => {
-    setUser(u);
-    try { localStorage.setItem("arivagam_user", JSON.stringify(u)); } catch {}
+    const { password: _pw, ...safeUser } = u;
+    setUser(safeUser);
+    try { localStorage.setItem("arivagam_user", JSON.stringify(safeUser)); } catch {}
     navigate(u.role === "admin" ? "admin" : u.role === "librarian" ? "librarian" : "member");
   }, [navigate]);
 
   const logout = useCallback(() => {
+    supabase.auth.signOut().catch(() => {});
     setUser(null);
     try { localStorage.removeItem("arivagam_user"); } catch {}
     navigate("home");
@@ -6388,7 +6409,10 @@ export default function App() {
         position, status: "waiting",
       }).select().single();
       if (error) throw error;
-      setWaitlist(prev => [...prev, dbToWaitlist(data)]);
+      const saved = dbToWaitlist(data);
+      setWaitlist(prev => [...prev, saved]);
+      showToast(`Added to waitlist for "${book.title}" at position ${saved.position}.`);
+      return;
     } catch {
       setWaitlist(prev => [...prev, {
         id: "WL" + Date.now(), bookId: book.id, bookTitle: book.title,
